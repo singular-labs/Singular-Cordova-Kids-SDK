@@ -8,7 +8,6 @@ function SingularConfig(apikey, secret) {
         this.limitDataSharing = null;
         this.shortLinkResolveTimeout = 10; // default timeout 10s
         this.globalProperties = {};
-        this.collectOAID = false;
         this.enableLogging = false;
         this.clipboardAttribution = false;
         this.espDomains = [];
@@ -79,11 +78,6 @@ SingularConfig.prototype.withShortLinkResolveTimeout = function(shortLinkResolve
 
 SingularConfig.prototype.withGlobalProperty = function(key, value,overrideExisting) {
     this.globalProperties[key] = {"Key":key, "Value":value,"OverrideExisting":overrideExisting};
-    return this;
-}
-
-SingularConfig.prototype.withOAIDCollection = function() {
-    this.collectOAID = true;
     return this;
 }
 
