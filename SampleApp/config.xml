@@ -25,18 +25,20 @@
         </custom-config-file>
     </platform>
     <platform name="ios">
+        <!-- Singular Kids iOS SDK 12.15.0+ (via SPM) requires iOS 15. -->
+        <preference name="deployment-target" value="15.0" />
         <hook type="before_build" src="scripts/updateAppDelegate.sh" />
         <hook type="after_platform_add" src="scripts/updateAppDelegate.sh" />
         <hook type="after_prepare" src="scripts/updateAppDelegate.sh" />
-        <custom-config-file platform="ios" target="Entitlements-Release.plist" parent="com.apple.developer.associated-domains" mode="replace">
+        <config-file target="*/Entitlements-Release.plist" parent="com.apple.developer.associated-domains">
             <array>
                 <string>applinks:sample.sng.link</string>
             </array>
-        </custom-config-file>
-        <custom-config-file platform="ios" target="Entitlements-Debug.plist" parent="com.apple.developer.associated-domains" mode="replace">
+        </config-file>
+        <config-file target="*/Entitlements-Debug.plist" parent="com.apple.developer.associated-domains">
             <array>
                 <string>applinks:sample.sng.link</string>
             </array>
-        </custom-config-file>
+        </config-file>
     </platform>
 </widget>

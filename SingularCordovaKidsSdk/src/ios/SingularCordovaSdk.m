@@ -13,9 +13,28 @@
 static NSString* apikey;
 static NSString* secret;
 static NSDictionary* _launchOptions;
+static NSUserActivity* pendingUserActivity;
+static NSDictionary* singularConfigDict;
+static SingularConfig* currentConfig;
 static SingularCordovaSdk* instance;
 + (NSDictionary*)launchOptions { return _launchOptions; }
-+ (void)setLaunchOptions:(NSDictionary*)options { _launchOptions = options; }
+
++ (dispatch_queue_t)singularQueue {
+    static dispatch_queue_t queue;
+    static dispatch_once_t onceToken;
+
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("net.singular.cordova.kids.sdk", DISPATCH_QUEUE_SERIAL);
+    });
+
+    return queue;
+}
+
++ (void)setLaunchOptions:(NSDictionary*)options {
+    dispatch_async([self singularQueue], ^{
+        _launchOptions = options;
+    });
+}
 
 - (void)pluginInitialize
 {
@@ -29,13 +48,47 @@ static SingularCordovaSdk* instance;
     [self.commandDelegate sendPluginResult:pluginResult callbackId:command.callbackId];
 }
 
-+ (void)startSessionWithUserActivity:(NSUserActivity*)userActivity{
-    [Singular startSession:apikey
-                   withKey:secret
-           andUserActivity:userActivity
-   withSingularLinkHandler:^(SingularLinkParams* params){
-        [instance handleSingularLink:params];
-    }];
++ (void)startSessionWithUserActivity:(NSUserActivity*)userActivity {
+    dispatch_async([self singularQueue], ^{
+        if (!currentConfig) {
+            pendingUserActivity = userActivity;
+            return;
+        }
+
+        [Singular startSession:apikey
+                       withKey:secret
+               andUserActivity:userActivity
+       withSingularLinkHandler:^(SingularLinkParams* params){
+            [instance handleSingularLink:params];
+        }
+    andShortLinkResolveTimeout:currentConfig.shortLinkResolveTimeOut];
+    });
+}
+
+// Handling a Singular Link delivered as a URL scheme. Call from application:openURL:options:,
+// or from scene:willConnectToSession:options: (URLContexts) and scene:openURLContexts:.
++ (void)startSessionWithOpenUrl:(NSURL*)url {
+    if (!url) {
+        return;
+    }
+
+    dispatch_async([self singularQueue], ^{
+        // Cold launch
+        if (!currentConfig) {
+            NSMutableDictionary* options = [_launchOptions mutableCopy] ?: [NSMutableDictionary dictionary];
+            options[UIApplicationLaunchOptionsURLKey] = url;
+            _launchOptions = options;
+            return;
+        }
+
+        // Warm resume
+        SingularConfig* singularConfig = [instance buildConfigFromDictionary:singularConfigDict];
+        singularConfig.openUrl = url;
+
+        currentConfig = singularConfig;
+
+        [Singular start:singularConfig];
+    });
 }
 
 - (void)handleSingularLink: (SingularLinkParams* )params{
@@ -212,29 +265,40 @@ static SingularCordovaSdk* instance;
     [self.commandDelegate sendPluginResult:pluginResult callbackId:command.callbackId];
 }
 
+// The JS withLogLevel() API takes android.util.Log style levels
+// Verbose=2, Debug=3, Info=4, Warn=5, Error=6, Assert=7
+
+// iOS native SDK log levels (SingularLogLevel)
+// None=0, Error=1, Warning=2, Info=3, Debug=4, Verbose=5
+
++ (SingularLogLevel)mapCordovaLogLevelToiOS:(NSInteger)cordovaLogLevel {
+    switch (cordovaLogLevel) {
+        case 2: return SingularLogLevelVerbose;
+        case 3: return SingularLogLevelDebug;
+        case 4: return SingularLogLevelInfo;
+        case 5: return SingularLogLevelWarning;
+        case 6: return SingularLogLevelError;
+        case 7: return SingularLogLevelNone;
+        default: return SingularLogLevelError;
+    }
+}
+
++ (void)applyLoggingConfig:(SingularConfig *)config
+             enableLogging:(BOOL)enableLogging
+                  logLevel:(NSInteger)logLevel {
+    config.enableLogging = enableLogging;
+    config.logLevel = [self mapCordovaLogLevelToiOS:logLevel];
+}
+
 - (void)init:(CDVInvokedUrlCommand*)command
 {
     initCallbackID = command.callbackId;
     
-    [self.commandDelegate runInBackground:^{
-        NSDictionary* singularConfigDict = [command.arguments objectAtIndex:0];
-        apikey = [singularConfigDict objectForKey:@"apikey"];
-        secret = [singularConfigDict objectForKey:@"secret"];
-        
-        // General Fields
-        SingularConfig* singularConfig = [[SingularConfig alloc] initWithApiKey:apikey andSecret:secret];
-        
-        // Singular Links fields
-        singularConfig.launchOptions = _launchOptions;
-        singularConfig.shortLinkResolveTimeOut = [[singularConfigDict objectForKey:@"shortLinkResolveTimeout"] longValue];
-        singularConfig.singularLinksHandler = ^(SingularLinkParams* params){
-            [self handleSingularLink: params];
-        };
-        
-        singularConfig.deviceAttributionCallback = ^(NSDictionary *deviceAttributionInfo) {
-            [self handleDeviceAttribution:deviceAttributionInfo];
-        };
-        
+    dispatch_async([SingularCordovaSdk singularQueue], ^{
+        singularConfigDict = [command.arguments objectAtIndex:0];
+
+        SingularConfig* singularConfig = [self buildConfigFromDictionary:singularConfigDict];
+
         // Global Properties fields
         NSDictionary* globalProperties = [singularConfigDict objectForKey:@"globalProperties"];
         if (globalProperties && [globalProperties count] > 0){
@@ -244,28 +308,6 @@ static SingularCordovaSdk* instance;
                                  overrideExisting:[[property objectForKey:@"OverrideExisting"] boolValue]];
             }
         }
-        
-        // SKAN
-        singularConfig.clipboardAttribution = [[singularConfigDict objectForKey:@"clipboardAttribution"] boolValue];
-        singularConfig.skAdNetworkEnabled = [[singularConfigDict objectForKey:@"skAdNetworkEnabled"] boolValue];
-        singularConfig.manualSkanConversionManagement = [[singularConfigDict objectForKey:@"manualSkanConversionManagement"] boolValue];
-        singularConfig.conversionValueUpdatedCallback = ^(NSInteger conversionValue) {
-            [self handleConversionValue: conversionValue];
-        };
-        
-        singularConfig.conversionValueUpdatedCallback = ^(NSInteger conversionValue) {
-            [self handleConversionValue: conversionValue];
-        };
-        
-        singularConfig.conversionValuesUpdatedCallback = ^(NSNumber * conversionValue, NSNumber * coarse, BOOL lock) {
-            [self handleConversionValues: conversionValue ? [conversionValue intValue] : -1 coarse: coarse ? [coarse intValue] :  -1 lock: lock];
-        };
-        
-        singularConfig.waitForTrackingAuthorizationWithTimeoutInterval =
-        [[singularConfigDict objectForKey:@"waitForTrackingAuthorizationWithTimeoutInterval"] intValue];
-
-        singularConfig.enableOdmWithTimeoutInterval =
-                [[singularConfigDict objectForKey:@"enableOdmWithTimeoutInterval"] intValue];
 
         NSString* customUserId = [singularConfigDict objectForKey:@"customUserId"];
         if (customUserId) {
@@ -273,7 +315,7 @@ static SingularCordovaSdk* instance;
         }
         
         NSNumber* limitDataSharing = [singularConfigDict objectForKey:@"limitDataSharing"];
-        if (![limitDataSharing isEqual:[NSNull null]]) {
+        if (limitDataSharing != nil && ![limitDataSharing isEqual:[NSNull null]]) {
             [Singular limitDataSharing:[limitDataSharing boolValue]];
         }
         
@@ -281,37 +323,15 @@ static SingularCordovaSdk* instance;
         if ([sessionTimeout intValue] >= 0) {
             [Singular setSessionTimeout:[sessionTimeout intValue]];
         }
-        
-        NSArray *espDomains = [singularConfigDict objectForKey:@"espDomains"];
-        if (espDomains) {
-            singularConfig.espDomains = espDomains;
-        }
 
-        NSArray *brandedDomains = [singularConfigDict objectForKey:@"brandedDomains"];
-        if (brandedDomains) {
-            singularConfig.brandedDomains = brandedDomains;
-        }
-
-        // SDID
-        NSString* customSdid = [singularConfigDict objectForKey:@"customSdid"];
-        if (![self isValidNonEmptyString:customSdid]) {
-            customSdid = nil;
-        }
-
-        singularConfig.customSdid = customSdid;
-        
-        singularConfig.sdidReceivedHandler = ^(NSString *result) {
-            [self handleSdidReceived:result];
-        };
-        
-        singularConfig.didSetSdidHandler = ^(NSString *result) {
-            [self handleDidSetSdid:result];
-        };
-
-        // push
-        singularConfig.pushNotificationLinkPath = [singularConfigDict objectForKey:@"pushNotificationsLinkPaths"];
+        singularConfig.launchOptions = _launchOptions;
+        singularConfig.userActivity = pendingUserActivity;
+        pendingUserActivity = nil;
+        _launchOptions = nil;
 
         [Singular start:singularConfig];
+
+        currentConfig = singularConfig;
         
         NSDictionary* paramsDict = @{
             @"type": @"InitDone",
@@ -327,7 +347,80 @@ static SingularCordovaSdk* instance;
         CDVPluginResult*  pluginResult = [CDVPluginResult resultWithStatus:CDVCommandStatus_OK messageAsString:jsonString];
         [pluginResult setKeepCallbackAsBool:YES];
         [self.commandDelegate sendPluginResult:pluginResult callbackId:command.callbackId];
-    }];
+    });
+}
+
+- (SingularConfig*)buildConfigFromDictionary:(NSDictionary*)singularConfigDict
+{
+    apikey = [singularConfigDict objectForKey:@"apikey"];
+    secret = [singularConfigDict objectForKey:@"secret"];
+    
+    // General Fields
+    SingularConfig* singularConfig = [[SingularConfig alloc] initWithApiKey:apikey andSecret:secret];
+    
+    // Singular Links fields
+    singularConfig.shortLinkResolveTimeOut = [[singularConfigDict objectForKey:@"shortLinkResolveTimeout"] longValue];
+    singularConfig.singularLinksHandler = ^(SingularLinkParams* params){
+        [self handleSingularLink: params];
+    };
+    
+    singularConfig.deviceAttributionCallback = ^(NSDictionary *deviceAttributionInfo) {
+        [self handleDeviceAttribution:deviceAttributionInfo];
+    };
+    
+    // SKAN
+    singularConfig.clipboardAttribution = [[singularConfigDict objectForKey:@"clipboardAttribution"] boolValue];
+    singularConfig.skAdNetworkEnabled = [[singularConfigDict objectForKey:@"skAdNetworkEnabled"] boolValue];
+    singularConfig.manualSkanConversionManagement = [[singularConfigDict objectForKey:@"manualSkanConversionManagement"] boolValue];
+    singularConfig.conversionValueUpdatedCallback = ^(NSInteger conversionValue) {
+        [self handleConversionValue: conversionValue];
+    };
+
+    singularConfig.conversionValuesUpdatedCallback = ^(NSNumber * conversionValue, NSNumber * coarse, BOOL lock) {
+        [self handleConversionValues: conversionValue ? [conversionValue intValue] : -1 coarse: coarse ? [coarse intValue] :  -1 lock: lock];
+    };
+    
+    singularConfig.waitForTrackingAuthorizationWithTimeoutInterval =
+    [[singularConfigDict objectForKey:@"waitForTrackingAuthorizationWithTimeoutInterval"] intValue];
+
+    singularConfig.enableOdmWithTimeoutInterval =
+            [[singularConfigDict objectForKey:@"enableOdmWithTimeoutInterval"] intValue];
+
+    NSArray *espDomains = [singularConfigDict objectForKey:@"espDomains"];
+    if (espDomains) {
+        singularConfig.espDomains = espDomains;
+    }
+
+    NSArray *brandedDomains = [singularConfigDict objectForKey:@"brandedDomains"];
+    if (brandedDomains) {
+        singularConfig.brandedDomains = brandedDomains;
+    }
+
+    // SDID
+    NSString* customSdid = [singularConfigDict objectForKey:@"customSdid"];
+    if (![self isValidNonEmptyString:customSdid]) {
+        customSdid = nil;
+    }
+
+    NSNumber* logLevel = [singularConfigDict objectForKey:@"logLevel"];
+    [SingularCordovaSdk applyLoggingConfig:singularConfig
+                             enableLogging:[[singularConfigDict objectForKey:@"enableLogging"] boolValue]
+                                  logLevel:[logLevel isKindOfClass:[NSNumber class]] ? [logLevel integerValue] : -1];
+    
+    singularConfig.customSdid = customSdid;
+    
+    singularConfig.sdidReceivedHandler = ^(NSString *result) {
+        [self handleSdidReceived:result];
+    };
+    
+    singularConfig.didSetSdidHandler = ^(NSString *result) {
+        [self handleDidSetSdid:result];
+    };
+
+    // push
+    singularConfig.pushNotificationLinkPath = [singularConfigDict objectForKey:@"pushNotificationsLinkPaths"];
+
+    return singularConfig;
 }
 
 - (void)event:(CDVInvokedUrlCommand*)command
